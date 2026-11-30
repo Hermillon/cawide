@@ -783,6 +783,22 @@ async fn test_rpc_set_push_channel_v2_and_agent_respond_e2e() {
         resp,
         RpcResponse::AgentRespond(Err("prompt no longer open".into()))
     );
+    let annotate_no_match = call_rpc(
+        &mut rsend,
+        &mut rrecv,
+        &mut req_id,
+        RpcRequest::AgentAnnotate {
+            session_id: "resp-sess".into(),
+            prompt_id: 0,
+            prompt: "hi".into(),
+            note: "test note".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        annotate_no_match,
+        RpcResponse::AgentAnnotate(Err("no pending alert for prompt".into()))
+    );
 
     // 3. OMP Approval: mismatch rejected, Option 0 sends \x11 after 700ms, Option 1 sends \x1b
     let app_start = Instant::now();

@@ -313,6 +313,7 @@ impl CawideServer {
             node_id,
             host_secret,
         );
+        push.set_registry(Arc::clone(&registry));
         push.spawn_dispatcher(alert_rx);
         push.spawn_activity_dispatcher(activity_rx);
         let trust_wake = Arc::new(tokio::sync::Notify::new());
