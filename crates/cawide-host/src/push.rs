@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -21,7 +22,28 @@ use crate::cloud::client::{CloudClient, CloudConfig};
 const MAX_ENC_BASE64_LEN: usize = 2800;
 const MAX_PLAINTEXT_JSON_BYTES: usize = (MAX_ENC_BASE64_LEN / 4) * 3 - 28;
 const TOOL_STEP_COALESCE_WINDOW: Duration = Duration::from_secs(20);
+pub const MAX_NOTE_CHARS: usize = 1024;
+pub const MAX_APPROVAL_PUSH_DELAY_MS: u64 = 10_000;
 
+pub fn sanitize_annotate_note(raw: &str) -> Result<String, String> {
+    if raw.len() > 8192 {
+        return Err("note exceeds maximum length".into());
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || (!c.is_control() && c != '\x1b'))
+        .take(MAX_NOTE_CHARS)
+        .collect();
+    if cleaned.trim().is_empty() {
+        return Err("note cannot be empty".into());
+    }
+    Ok(cleaned)
+}
+
+struct PendingApproval {
+    alert: AgentAlert,
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentAlertKind {
@@ -656,6 +678,34 @@ fn save_channels_atomic(
     Ok(())
 }
 
+fn approval_push_delay_from_env() -> u64 {
+    match std::env::var("CAWIDE_APPROVAL_PUSH_DELAY_MS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(val) => {
+                if val > MAX_APPROVAL_PUSH_DELAY_MS {
+                    tracing::warn!(
+                        raw = %raw,
+                        capped = MAX_APPROVAL_PUSH_DELAY_MS,
+                        "CAWIDE_APPROVAL_PUSH_DELAY_MS exceeds maximum, capping"
+                    );
+                    MAX_APPROVAL_PUSH_DELAY_MS
+                } else {
+                    val
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    raw = %raw,
+                    error = %e,
+                    "invalid CAWIDE_APPROVAL_PUSH_DELAY_MS; defaulting to 0"
+                );
+                0
+            }
+        },
+        Err(_) => 0,
+    }
+}
+
 struct PrunedChannels {
     snapshot: Option<HashMap<String, PushChannelV2>>,
     deliverable: Vec<(String, PushChannelV2)>,
@@ -668,6 +718,11 @@ pub struct PushService {
     host_secret: [u8; 32],
     channels: Mutex<HashMap<String, PushChannelV2>>,
     cloud: Option<Arc<CloudClient>>,
+    approval_push_delay: AtomicU64,
+    registry: OnceLock<Arc<crate::net::registry::SessionRegistry>>,
+    warned_no_registry: AtomicBool,
+    pending_approvals: Mutex<HashMap<u64, PendingApproval>>,
+    next_pending_id: AtomicU64,
 }
 
 impl std::fmt::Debug for PushService {
@@ -739,6 +794,11 @@ impl PushService {
             host_secret,
             channels: Mutex::new(initial_channels),
             cloud,
+            approval_push_delay: AtomicU64::new(approval_push_delay_from_env()),
+            registry: OnceLock::new(),
+            warned_no_registry: AtomicBool::new(false),
+            pending_approvals: Mutex::new(HashMap::new()),
+            next_pending_id: AtomicU64::new(1),
         })
     }
 
@@ -909,93 +969,263 @@ impl PushService {
         deliverable
     }
 
+    pub fn approval_push_delay_ms(&self) -> u64 {
+        self.approval_push_delay.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_approval_push_delay_ms(&self, ms: u64) {
+        let capped = ms.min(MAX_APPROVAL_PUSH_DELAY_MS);
+        self.approval_push_delay.store(capped, Ordering::Relaxed);
+    }
+
+    pub fn set_registry(&self, registry: Arc<crate::net::registry::SessionRegistry>) {
+        let _ = self.registry.set(registry);
+    }
+
+    fn is_prompt_still_open(&self, session_id: &str, attention_id: u64, prompt: &str) -> bool {
+        match self.registry.get() {
+            Some(reg) => reg.is_prompt_open(session_id, attention_id, prompt),
+            None => {
+                if self.approval_push_delay_ms() > 0
+                    && !self.warned_no_registry.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        "approval push delay configured but SessionRegistry is not registered on PushService; cannot verify prompt resolution"
+                    );
+                }
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pending_approvals_count(&self) -> usize {
+        self.pending_approvals.lock().len()
+    }
+
+    fn take_pending(
+        &self,
+        session_id: &str,
+        prompt_id: u64,
+        prompt: &str,
+    ) -> Option<PendingApproval> {
+        if prompt_id == 0 && prompt.is_empty() {
+            return None;
+        }
+
+        let mut pending_lock = self.pending_approvals.lock();
+        let mut matched_id = None;
+        for (&id, entry) in pending_lock.iter() {
+            if entry.alert.session_id == session_id {
+                let id_matches = prompt_id != 0 && entry.alert.attention_id == prompt_id;
+                let text_matches = prompt_id == 0
+                    && !prompt.is_empty()
+                    && entry.alert.detail.prompt.as_deref() == Some(prompt);
+                if id_matches || text_matches {
+                    matched_id = Some(id);
+                    break;
+                }
+            }
+        }
+        matched_id.and_then(|id| pending_lock.remove(&id))
+    }
+
+    pub fn cancel_pending_approval(&self, session_id: &str, prompt_id: u64, prompt: &str) -> bool {
+        if let Some(mut pending) = self.take_pending(session_id, prompt_id, prompt) {
+            if let Some(cancel_tx) = pending.cancel_tx.take() {
+                let _ = cancel_tx.send(());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn annotate_pending_approval(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt_id: u64,
+        prompt: &str,
+        note: String,
+    ) -> Result<(), String> {
+        let clean_note = sanitize_annotate_note(&note)?;
+
+        let Some(mut pending) = self.take_pending(session_id, prompt_id, prompt) else {
+            return Err("no pending alert for prompt".into());
+        };
+
+        if !self.is_prompt_still_open(session_id, prompt_id, prompt) {
+            if let Some(cancel_tx) = pending.cancel_tx.take() {
+                let _ = cancel_tx.send(());
+            }
+            return Err("prompt no longer open".into());
+        }
+
+        if let Some(cancel_tx) = pending.cancel_tx.take() {
+            let _ = cancel_tx.send(());
+        }
+        pending.alert.detail.summary = Some(clean_note);
+        self.dispatch_alert(&pending.alert).await;
+        Ok(())
+    }
+
+    async fn dispatch_alert(self: &Arc<Self>, alert: &AgentAlert) {
+        let host_epoch = self.auth.managed_epoch_or_zero();
+        let channels = self.deliverable_channels_v2_async().await;
+        if channels.is_empty() {
+            return;
+        }
+        let Some(cloud) = &self.cloud else {
+            tracing::debug!("push notification dropped: cloud client not configured");
+            return;
+        };
+
+        let host_node_id = hex::encode(self.host_node_id);
+        let host_name = crate::net::dispatcher::host_display_name();
+
+        for (client_hex, channel) in channels {
+            let payload = match build_notify_payload(
+                &channel,
+                &host_node_id,
+                &host_name,
+                alert,
+                host_epoch,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to build push notify payload");
+                    continue;
+                }
+            };
+            let cloud = Arc::clone(cloud);
+            let this_sub = Arc::clone(self);
+            let channel_for_remove = channel.clone();
+            let secret = channel.secret;
+
+            tokio::spawn(async move {
+                if !this_sub.auth.epoch_still_current(host_epoch) {
+                    tracing::debug!("push notify dropped: host epoch changed");
+                    return;
+                }
+                let body = match serde_json::to_vec(&payload) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to serialize push notify payload");
+                        return;
+                    }
+                };
+                match cloud
+                    .post_signed_with_bearer(
+                        "/api/v1/push/notify",
+                        body,
+                        &this_sub.host_secret,
+                        &this_sub.host_node_id,
+                        Some(&secret),
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        if resp.status == 202 {
+                            tracing::debug!("push notification accepted");
+                        } else if resp.status == 401 || resp.status == 404 || resp.status == 410 {
+                            tracing::info!(
+                                status = resp.status,
+                                client = %client_hex,
+                                "push channel invalid or gone; removing"
+                            );
+                            let _ = this_sub
+                                .remove_channel_if_matches(&client_hex, &channel_for_remove)
+                                .await;
+                        } else {
+                            tracing::warn!(
+                                status = resp.status,
+                                error = %resp.error_message(),
+                                "push notification failed"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "push notification request failed");
+                    }
+                }
+            });
+        }
+    }
+
     pub fn spawn_dispatcher(self: &Arc<Self>, mut rx: tokio::sync::mpsc::Receiver<AgentAlert>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(alert) = rx.recv().await {
-                let host_epoch = this.auth.managed_epoch_or_zero();
-                let channels = this.deliverable_channels_v2_async().await;
-                if channels.is_empty() {
+                let delay_ms = this.approval_push_delay_ms();
+                if delay_ms == 0 || alert.kind != AgentAlertKind::NeedsApproval {
+                    this.dispatch_alert(&alert).await;
                     continue;
                 }
-                let Some(cloud) = &this.cloud else {
-                    tracing::debug!("push notification dropped: cloud client not configured");
-                    continue;
+
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let pending = PendingApproval {
+                    alert: alert.clone(),
+                    cancel_tx: Some(cancel_tx),
                 };
 
-                let host_node_id = hex::encode(this.host_node_id);
-                let host_name = crate::net::dispatcher::host_display_name();
-
-                for (client_hex, channel) in channels {
-                    let payload = match build_notify_payload(
-                        &channel,
-                        &host_node_id,
-                        &host_name,
-                        &alert,
-                        host_epoch,
-                    ) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "failed to build push notify payload");
-                            continue;
-                        }
-                    };
-                    let cloud = Arc::clone(cloud);
-                    let this_sub = Arc::clone(&this);
-                    let channel_for_remove = channel.clone();
-                    let secret = channel.secret;
-
-                    tokio::spawn(async move {
-                        if !this_sub.auth.epoch_still_current(host_epoch) {
-                            tracing::debug!("push notify dropped: host epoch changed");
-                            return;
-                        }
-                        let body = match serde_json::to_vec(&payload) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "failed to serialize push notify payload");
-                                return;
+                let pending_id = {
+                    let mut pending_lock = this.pending_approvals.lock();
+                    let prompt_text = alert.detail.prompt.as_deref().unwrap_or_default();
+                    let mut to_cancel = Vec::new();
+                    for (&id, existing) in pending_lock.iter() {
+                        if existing.alert.session_id == alert.session_id {
+                            let same_attn = alert.attention_id != 0
+                                && existing.alert.attention_id == alert.attention_id;
+                            let same_prompt = !prompt_text.is_empty()
+                                && existing.alert.detail.prompt.as_deref() == Some(prompt_text);
+                            if same_attn || same_prompt {
+                                to_cancel.push(id);
                             }
-                        };
-                        match cloud
-                            .post_signed_with_bearer(
-                                "/api/v1/push/notify",
-                                body,
-                                &this_sub.host_secret,
-                                &this_sub.host_node_id,
-                                Some(&secret),
-                            )
-                            .await
-                        {
-                            Ok(resp) => {
-                                if resp.status == 202 {
-                                    tracing::debug!("push notification accepted");
-                                } else if resp.status == 401
-                                    || resp.status == 404
-                                    || resp.status == 410
-                                {
-                                    tracing::info!(
-                                        status = resp.status,
-                                        client = %client_hex,
-                                        "push channel invalid or gone; removing"
-                                    );
-                                    let _ = this_sub
-                                        .remove_channel_if_matches(&client_hex, &channel_for_remove)
-                                        .await;
+                        }
+                    }
+                    for id in to_cancel {
+                        if let Some(mut old) = pending_lock.remove(&id) {
+                            if let Some(cancel_tx) = old.cancel_tx.take() {
+                                let _ = cancel_tx.send(());
+                            }
+                        }
+                    }
+                    let id = this.next_pending_id.fetch_add(1, Ordering::Relaxed);
+                    pending_lock.insert(id, pending);
+                    id
+                };
+
+                let this_timer = Arc::clone(&this);
+                let session_id = alert.session_id.clone();
+                let attention_id = alert.attention_id;
+                let prompt_text = alert.detail.prompt.clone().unwrap_or_default();
+                let delay = Duration::from_millis(delay_ms);
+
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx => {}
+                        _ = tokio::time::sleep(delay) => {
+                            let pending = {
+                                let mut pending_lock = this_timer.pending_approvals.lock();
+                                pending_lock.remove(&pending_id)
+                            };
+                            if let Some(pending) = pending {
+                                let still_open = this_timer.is_prompt_still_open(&session_id, attention_id, &prompt_text);
+                                if still_open {
+                                    this_timer.dispatch_alert(&pending.alert).await;
                                 } else {
-                                    tracing::warn!(
-                                        status = resp.status,
-                                        error = %resp.error_message(),
-                                        "push notification failed"
+                                    tracing::debug!(
+                                        session = %session_id,
+                                        attention = attention_id,
+                                        "pending approval push cancelled: prompt resolved before expiry"
                                     );
                                 }
                             }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "push notification request failed");
-                            }
                         }
-                    });
-                }
+                    }
+                });
             }
         });
     }
@@ -2196,5 +2426,666 @@ mod tests {
         let reloaded =
             PushService::open_with_cloud(tmp.path(), auth, [0x11u8; 32], [0x11u8; 32], None);
         assert!(reloaded.deliverable_channels_v2().is_empty());
+    }
+    async fn setup_mock_cloud_push_server() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::Receiver<serde_json::Value>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let mut total = 0usize;
+                loop {
+                    let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let content_len = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = hdr_end + 4;
+                        if total >= body_start + content_len {
+                            if let Ok(body) = serde_json::from_slice::<serde_json::Value>(
+                                &buf[body_start..body_start + content_len],
+                            ) {
+                                let _ = tx.send(body).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                let resp =
+                    "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        (addr, rx, handle)
+    }
+
+    fn decrypt_test_payload(payload: &serde_json::Value, key: &[u8]) -> AlertPlaintext {
+        let enc = payload["enc"].as_str().unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(enc)
+            .unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+        let kind = payload["kind"].as_str().unwrap();
+        let session_id = payload["session_id"].as_str().unwrap();
+        let prompt_id = payload["prompt_id"].as_u64().unwrap();
+        let host_node_id = payload["host_node_id"].as_str().unwrap();
+        let aad = format!("cawide-push/1|{host_node_id}|{session_id}|{prompt_id}|{kind}");
+        let pt_bytes = cipher
+            .decrypt(
+                Nonce::from_slice(&raw[..12]),
+                Payload {
+                    msg: &raw[12..],
+                    aad: aad.as_bytes(),
+                },
+            )
+            .unwrap();
+        serde_json::from_slice(&pt_bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_approval_grace_window_delay_zero_unchanged() {
+        let (addr, mut received_rx, handle) = setup_mock_cloud_push_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let client = [0x55u8; 32];
+        auth.add_key(client, "iPhone".into()).unwrap();
+        let key = vec![0x42u8; 32];
+        let cloud = Arc::new(CloudClient::new_insecure_for_test(format!("http://{addr}")));
+        let service = PushService::open_with_cloud(
+            tmp.path(),
+            Arc::clone(&auth),
+            [0x11u8; 32],
+            [0x11u8; 32],
+            Some(cloud),
+        );
+        service.set_approval_push_delay_ms(0);
+        service
+            .set_channel_v2(
+                client,
+                Some(PushChannelV2 {
+                    channel_id: "ch-1".into(),
+                    secret: "0123456789abcdef".repeat(4),
+                    content_key: key.clone(),
+                    caps: PUSH_CAP_E2E_CONTENT,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.spawn_dispatcher(rx);
+
+        tx.send(AgentAlert {
+            session_id: "sess-1".into(),
+            agent: "claude".into(),
+            kind: AgentAlertKind::NeedsApproval,
+            attention_id: 101,
+            detail: AlertDetail {
+                actionable: true,
+                prompt: Some("Allow bash: cargo test?".into()),
+                options: vec!["Allow".into(), "Deny".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+        let payload = tokio::time::timeout(Duration::from_secs(3), received_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(payload["kind"], "needs_approval");
+        assert_eq!(payload["prompt_id"], 101);
+        let pt = decrypt_test_payload(&payload, &key);
+        assert_eq!(pt.prompt.as_deref(), Some("Allow bash: cargo test?"));
+        assert_eq!(pt.summary, None);
+        assert_eq!(service.pending_approvals_count(), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_approval_grace_window_respond_before_expiry_cancels_push() {
+        tokio::time::pause();
+
+        let (addr, mut received_rx, handle) = setup_mock_cloud_push_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let client = [0x55u8; 32];
+        auth.add_key(client, "iPhone".into()).unwrap();
+        let key = vec![0x42u8; 32];
+        let cloud = Arc::new(CloudClient::new_insecure_for_test(format!("http://{addr}")));
+        let service = PushService::open_with_cloud(
+            tmp.path(),
+            Arc::clone(&auth),
+            [0x11u8; 32],
+            [0x11u8; 32],
+            Some(cloud),
+        );
+        service.set_approval_push_delay_ms(2000);
+        service
+            .set_channel_v2(
+                client,
+                Some(PushChannelV2 {
+                    channel_id: "ch-1".into(),
+                    secret: "0123456789abcdef".repeat(4),
+                    content_key: key.clone(),
+                    caps: PUSH_CAP_E2E_CONTENT,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.spawn_dispatcher(rx);
+
+        tx.send(AgentAlert {
+            session_id: "sess-1".into(),
+            agent: "claude".into(),
+            kind: AgentAlertKind::NeedsApproval,
+            attention_id: 102,
+            detail: AlertDetail {
+                actionable: true,
+                prompt: Some("Allow bash: rm -rf?".into()),
+                options: vec!["Allow".into(), "Deny".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+        tokio::task::yield_now().await;
+        assert_eq!(service.pending_approvals_count(), 1);
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(received_rx.try_recv().is_err());
+
+        assert!(service.cancel_pending_approval("sess-1", 102, "Allow bash: rm -rf?"));
+        assert_eq!(service.pending_approvals_count(), 0);
+
+        tokio::time::advance(Duration::from_millis(3000)).await;
+        tokio::task::yield_now().await;
+
+        assert!(received_rx.try_recv().is_err());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_approval_grace_window_expiry_dispatches_push() {
+        tokio::time::pause();
+
+        let (addr, mut received_rx, handle) = setup_mock_cloud_push_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let client = [0x55u8; 32];
+        auth.add_key(client, "iPhone".into()).unwrap();
+        let key = vec![0x42u8; 32];
+        let cloud = Arc::new(CloudClient::new_insecure_for_test(format!("http://{addr}")));
+        let service = PushService::open_with_cloud(
+            tmp.path(),
+            Arc::clone(&auth),
+            [0x11u8; 32],
+            [0x11u8; 32],
+            Some(cloud),
+        );
+        service.set_approval_push_delay_ms(2000);
+        service
+            .set_channel_v2(
+                client,
+                Some(PushChannelV2 {
+                    channel_id: "ch-1".into(),
+                    secret: "0123456789abcdef".repeat(4),
+                    content_key: key.clone(),
+                    caps: PUSH_CAP_E2E_CONTENT,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.spawn_dispatcher(rx);
+
+        tx.send(AgentAlert {
+            session_id: "sess-1".into(),
+            agent: "claude".into(),
+            kind: AgentAlertKind::NeedsApproval,
+            attention_id: 103,
+            detail: AlertDetail {
+                actionable: true,
+                prompt: Some("Allow bash: cargo check?".into()),
+                options: vec!["Allow".into(), "Deny".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+        tokio::task::yield_now().await;
+        assert_eq!(service.pending_approvals_count(), 1);
+
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        assert!(received_rx.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_millis(1500)).await;
+
+        tokio::time::resume();
+        let payload = tokio::time::timeout(Duration::from_secs(3), received_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload["prompt_id"], 103);
+        assert_eq!(service.pending_approvals_count(), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_approval_grace_window_annotate_immediate_push_with_summary() {
+        tokio::time::pause();
+
+        let (addr, mut received_rx, handle) = setup_mock_cloud_push_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let client = [0x55u8; 32];
+        auth.add_key(client, "iPhone".into()).unwrap();
+        let key = vec![0x42u8; 32];
+        let cloud = Arc::new(CloudClient::new_insecure_for_test(format!("http://{addr}")));
+        let service = PushService::open_with_cloud(
+            tmp.path(),
+            Arc::clone(&auth),
+            [0x11u8; 32],
+            [0x11u8; 32],
+            Some(cloud),
+        );
+        service.set_approval_push_delay_ms(2000);
+        service
+            .set_channel_v2(
+                client,
+                Some(PushChannelV2 {
+                    channel_id: "ch-1".into(),
+                    secret: "0123456789abcdef".repeat(4),
+                    content_key: key.clone(),
+                    caps: PUSH_CAP_E2E_CONTENT,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.spawn_dispatcher(rx);
+
+        tx.send(AgentAlert {
+            session_id: "sess-1".into(),
+            agent: "claude".into(),
+            kind: AgentAlertKind::NeedsApproval,
+            attention_id: 104,
+            detail: AlertDetail {
+                actionable: true,
+                prompt: Some("Allow bash: git reset --hard?".into()),
+                options: vec!["Allow".into(), "Deny".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+        tokio::task::yield_now().await;
+        assert_eq!(service.pending_approvals_count(), 1);
+
+        tokio::time::advance(Duration::from_millis(300)).await;
+        assert!(received_rx.try_recv().is_err());
+
+        // Annotate with prompt_id = 0 (match by prompt string)
+        service
+            .annotate_pending_approval(
+                "sess-1",
+                0,
+                "Allow bash: git reset --hard?",
+                "Risk: hard reset drops uncommitted changes".into(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(service.pending_approvals_count(), 0);
+
+        tokio::time::resume();
+        let payload = tokio::time::timeout(Duration::from_secs(3), received_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let pt = decrypt_test_payload(&payload, &key);
+        assert_eq!(
+            pt.summary.as_deref(),
+            Some("Risk: hard reset drops uncommitted changes")
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert!(received_rx.try_recv().is_err());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_approval_grace_window_annotate_no_match_returns_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let service =
+            PushService::open_with_cloud(tmp.path(), auth, [0x11u8; 32], [0x11u8; 32], None);
+        service.set_approval_push_delay_ms(2000);
+
+        let res = service
+            .annotate_pending_approval("no-sess", 0, "No prompt", "Note".into())
+            .await;
+        assert_eq!(res, Err("no pending alert for prompt".into()));
+    }
+
+    #[tokio::test]
+    async fn test_approval_grace_window_human_tui_answer_cancels_push() {
+        tokio::time::pause();
+
+        let (addr, mut received_rx, handle) = setup_mock_cloud_push_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let client = [0x55u8; 32];
+        auth.add_key(client, "iPhone".into()).unwrap();
+        let key = vec![0x42u8; 32];
+        let cloud = Arc::new(CloudClient::new_insecure_for_test(format!("http://{addr}")));
+        let service = PushService::open_with_cloud(
+            tmp.path(),
+            Arc::clone(&auth),
+            [0x11u8; 32],
+            [0x11u8; 32],
+            Some(cloud),
+        );
+        service.set_approval_push_delay_ms(2000);
+        service
+            .set_channel_v2(
+                client,
+                Some(PushChannelV2 {
+                    channel_id: "ch-1".into(),
+                    secret: "0123456789abcdef".repeat(4),
+                    content_key: key.clone(),
+                    caps: PUSH_CAP_E2E_CONTENT,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Setup SessionRegistry
+        let broadcaster = Arc::new(crate::net::broadcaster::HostEventBroadcaster::new(16));
+        let registry = Arc::new(crate::net::registry::SessionRegistry::new(
+            tmp.path().to_path_buf(),
+            None,
+            vec![],
+            broadcaster,
+        ));
+        registry
+            .create_session("sess-tui", None, None, 80, 24)
+            .unwrap();
+        registry.apply_hook(
+            "sess-tui",
+            "claude",
+            AgentStatus::WaitingForInput {
+                prompt: "Allow bash: cargo test?".into(),
+                options: vec!["Allow".into(), "Deny".into()],
+            },
+        );
+        service.set_registry(Arc::clone(&registry));
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.spawn_dispatcher(rx);
+
+        tx.send(AgentAlert {
+            session_id: "sess-tui".into(),
+            agent: "claude".into(),
+            kind: AgentAlertKind::NeedsApproval,
+            attention_id: 105,
+            detail: AlertDetail {
+                actionable: true,
+                prompt: Some("Allow bash: cargo test?".into()),
+                options: vec!["Allow".into(), "Deny".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+        tokio::task::yield_now().await;
+        assert_eq!(service.pending_approvals_count(), 1);
+
+        // Human in TUI responds at 500 ms -> tracker switches to Thinking
+        tokio::time::advance(Duration::from_millis(500)).await;
+        registry.apply_hook(
+            "sess-tui",
+            "claude",
+            AgentStatus::Thinking {
+                task_desc: String::new(),
+            },
+        );
+
+        // Advance past 2000 ms expiry
+        tokio::time::advance(Duration::from_millis(3000)).await;
+        tokio::task::yield_now().await;
+
+        // Push cancelled because is_prompt_open is false!
+        assert!(received_rx.try_recv().is_err());
+        assert_eq!(service.pending_approvals_count(), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_non_approval_alerts_bypass_grace_window() {
+        let (addr, mut received_rx, handle) = setup_mock_cloud_push_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let client = [0x55u8; 32];
+        auth.add_key(client, "iPhone".into()).unwrap();
+        let key = vec![0x42u8; 32];
+        let cloud = Arc::new(CloudClient::new_insecure_for_test(format!("http://{addr}")));
+        let service = PushService::open_with_cloud(
+            tmp.path(),
+            Arc::clone(&auth),
+            [0x11u8; 32],
+            [0x11u8; 32],
+            Some(cloud),
+        );
+        service.set_approval_push_delay_ms(5000);
+        service
+            .set_channel_v2(
+                client,
+                Some(PushChannelV2 {
+                    channel_id: "ch-1".into(),
+                    secret: "0123456789abcdef".repeat(4),
+                    content_key: key.clone(),
+                    caps: PUSH_CAP_E2E_CONTENT,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.spawn_dispatcher(rx);
+
+        tx.send(AgentAlert {
+            session_id: "sess-1".into(),
+            agent: "claude".into(),
+            kind: AgentAlertKind::Finished,
+            attention_id: 0,
+            detail: AlertDetail {
+                actionable: false,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+        let payload = tokio::time::timeout(Duration::from_secs(3), received_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload["kind"], "finished");
+        assert_eq!(service.pending_approvals_count(), 0);
+        handle.abort();
+    }
+
+    #[test]
+    fn test_sanitize_annotate_note() {
+        assert!(sanitize_annotate_note("").is_err());
+        assert!(sanitize_annotate_note("   \n\t  ").is_err());
+        assert_eq!(
+            sanitize_annotate_note("Safe cargo test").unwrap(),
+            "Safe cargo test"
+        );
+        let long_note = "a".repeat(2000);
+        let cleaned = sanitize_annotate_note(&long_note).unwrap();
+        assert_eq!(cleaned.len(), MAX_NOTE_CHARS);
+
+        let with_ctrl = "Hello\x00 World\x1b!";
+        assert_eq!(sanitize_annotate_note(with_ctrl).unwrap(), "Hello World!");
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_approval_grace_window_annotate_and_timer_race_concurrency() {
+        let (addr, mut received_rx, handle) = setup_mock_cloud_push_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("authorized_keys");
+        let auth = Arc::new(AuthorizedKeysStore::open_or_create(auth_path).unwrap());
+        let client = [0x55u8; 32];
+        auth.add_key(client, "iPhone".into()).unwrap();
+        let key = vec![0x42u8; 32];
+        let cloud = Arc::new(CloudClient::new_insecure_for_test(format!("http://{addr}")));
+        let service = PushService::open_with_cloud(
+            tmp.path(),
+            Arc::clone(&auth),
+            [0x11u8; 32],
+            [0x11u8; 32],
+            Some(cloud),
+        );
+        service
+            .set_channel_v2(
+                client,
+                Some(PushChannelV2 {
+                    channel_id: "ch-1".into(),
+                    secret: "0123456789abcdef".repeat(4),
+                    content_key: key.clone(),
+                    caps: PUSH_CAP_E2E_CONTENT,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 200 iterations racing annotate against timer expiry concurrently
+        for i in 0..200 {
+            let session_id = format!("sess-race-{i}");
+            let attention_id = (i + 1) as u64;
+            let prompt = format!("Allow tool {i}?");
+            let delay = Duration::from_millis(5);
+
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            let pending = PendingApproval {
+                alert: AgentAlert {
+                    session_id: session_id.clone(),
+                    agent: "claude".into(),
+                    kind: AgentAlertKind::NeedsApproval,
+                    attention_id,
+                    detail: AlertDetail {
+                        actionable: true,
+                        prompt: Some(prompt.clone()),
+                        options: vec!["Allow".into(), "Deny".into()],
+                        ..Default::default()
+                    },
+                },
+                cancel_tx: Some(cancel_tx),
+            };
+
+            let pending_id = {
+                let mut pending_lock = service.pending_approvals.lock();
+                let id = service.next_pending_id.fetch_add(1, Ordering::Relaxed);
+                pending_lock.insert(id, pending);
+                id
+            };
+
+            let this_timer = Arc::clone(&service);
+            let s_id = session_id.clone();
+            let p_text = prompt.clone();
+
+            let timer_task = tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {
+                        let pending = {
+                            let mut pending_lock = this_timer.pending_approvals.lock();
+                            pending_lock.remove(&pending_id)
+                        };
+                        if let Some(pending) = pending {
+                            let still_open = this_timer.is_prompt_still_open(&s_id, attention_id, &p_text);
+                            if still_open {
+                                this_timer.dispatch_alert(&pending.alert).await;
+                            }
+                        }
+                    }
+                    _ = cancel_rx => {}
+                }
+            });
+
+            let this_annotate = Arc::clone(&service);
+            let s_id_ann = session_id.clone();
+            let p_text_ann = prompt.clone();
+            let annotate_task = tokio::spawn(async move {
+                if i % 2 == 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let _ = this_annotate
+                    .annotate_pending_approval(
+                        &s_id_ann,
+                        attention_id,
+                        &p_text_ann,
+                        format!("Note {i}"),
+                    )
+                    .await;
+            });
+
+            let _ = tokio::join!(timer_task, annotate_task);
+
+            let payload = tokio::time::timeout(Duration::from_secs(3), received_rx.recv())
+                .await
+                .expect("must receive push within timeout")
+                .expect("channel must not close");
+
+            assert_eq!(payload["session_id"], session_id);
+            assert_eq!(payload["prompt_id"], attention_id);
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                received_rx.try_recv().is_err(),
+                "duplicate push sent for {session_id}"
+            );
+        }
+
+        handle.abort();
     }
 }
