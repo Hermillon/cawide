@@ -30,13 +30,12 @@ use cawide_protocol::{ALPN_CAWIDE, ALPN_CAWIDE_LEGACY, ALPN_CAWIDE_PAIR};
 /// Host events buffered per Control stream before a slow client lags.
 const HOST_EVENT_CAPACITY: usize = 64;
 
-/// `$HOME/.cache/cawide/uploads`. Never a shared temp dir, where another local
-/// user could pre-create the path.
+/// `$HOME/.cache/cawide/uploads` (via `home_dir()`). Never a shared temp dir,
+/// where another local user could pre-create the path.
 fn default_upload_dir() -> Result<PathBuf, NetError> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".cache/cawide/uploads"))
-        .ok_or(NetError::UploadDirUnavailable)
+    crate::net::ipc::home_dir()
+        .map(|h| h.join(".cache").join("cawide").join("uploads"))
+        .map_err(|_| NetError::UploadDirUnavailable)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,9 +145,7 @@ impl CawideServer {
                 crate::pty::session::is_inherited_terminal_identity(&ks).then_some((ks, v))
             })
             .collect();
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
+        let home = crate::net::ipc::home_dir().ok();
         let tmpdir = std::env::var_os("TMPDIR")
             .filter(|t| !t.is_empty())
             .map(PathBuf::from);
@@ -755,5 +752,69 @@ mod tests {
         let out = sanitize_inherited_path(&path, vars, None, None, &keep_bin);
         let entries: Vec<PathBuf> = std::env::split_paths(&out).collect();
         assert_eq!(entries, vec![keep_bin]);
+    }
+
+    #[test]
+    fn default_upload_dir_uses_home_dir() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        env.set("HOME", tmp.path());
+        assert_eq!(
+            super::default_upload_dir().expect("default_upload_dir"),
+            tmp.path().join(".cache").join("cawide").join("uploads")
+        );
+    }
+
+    #[test]
+    fn default_upload_dir_errors_when_home_unavailable() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        env.remove("HOME");
+        env.remove("USERPROFILE");
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        let err = super::default_upload_dir().expect_err("expected UploadDirUnavailable");
+        assert!(matches!(
+            err,
+            crate::net::error::NetError::UploadDirUnavailable
+        ));
+        assert_eq!(
+            err.to_string(),
+            "Cannot determine upload directory: home directory is unavailable"
+        );
+
+        env.set("HOME", "");
+        let err = super::default_upload_dir().expect_err("empty HOME without fallback");
+        assert!(matches!(
+            err,
+            crate::net::error::NetError::UploadDirUnavailable
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_upload_dir_windows_falls_back_to_userprofile_and_homedrive() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        env.remove("HOME");
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        env.set("USERPROFILE", r"C:\Users\Alice");
+        assert_eq!(
+            super::default_upload_dir().expect("USERPROFILE fallback"),
+            PathBuf::from(r"C:\Users\Alice\.cache\cawide\uploads")
+        );
+
+        env.set("HOME", "");
+        assert_eq!(
+            super::default_upload_dir().expect("empty HOME falls back to USERPROFILE"),
+            PathBuf::from(r"C:\Users\Alice\.cache\cawide\uploads")
+        );
+
+        env.remove("USERPROFILE");
+        env.set("HOMEDRIVE", "D:");
+        env.set("HOMEPATH", r"\Users\Bob");
+        assert_eq!(
+            super::default_upload_dir().expect("HOMEDRIVE+HOMEPATH fallback"),
+            PathBuf::from(r"D:\Users\Bob\.cache\cawide\uploads")
+        );
     }
 }

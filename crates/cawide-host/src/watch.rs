@@ -82,8 +82,8 @@ impl RootWatchers {
         broadcaster: Arc<HostEventBroadcaster>,
         initial_root: &Path,
     ) -> Result<Self, NetError> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
+        let home = crate::net::ipc::home_dir()
+            .ok()
             .and_then(|h| h.canonicalize().ok());
         let mut active = HashMap::new();
         let canonical_initial = initial_root
@@ -418,5 +418,33 @@ mod tests {
         assert!(is_excluded(Path::new("/"), None));
         assert!(!is_excluded(Path::new("/Users"), None));
         assert!(!is_excluded(Path::new("/Users/alice"), None));
+    }
+
+    #[test]
+    fn test_root_watchers_new_excludes_home_dir() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("create home");
+        env.set("HOME", &home);
+
+        let broadcaster = Arc::new(HostEventBroadcaster::new(8));
+        let watchers = RootWatchers::new(broadcaster, &home).expect("RootWatchers::new");
+        assert!(watchers.active.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_root_watchers_new_excludes_windows_userprofile_when_home_unset() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("create home");
+        env.remove("HOME");
+        env.set("USERPROFILE", &home);
+
+        let broadcaster = Arc::new(HostEventBroadcaster::new(8));
+        let watchers = RootWatchers::new(broadcaster, &home).expect("RootWatchers::new");
+        assert!(watchers.active.is_empty());
     }
 }

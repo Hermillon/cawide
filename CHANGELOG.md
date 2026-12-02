@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.16.2] - 2026-12-02
+
+### Added
+- Cancelable approval push grace window (`CAWIDE_APPROVAL_PUSH_DELAY_MS`, default `0` ms, capped at `10000` ms) and `AgentAnnotate` RPC for attaching supervisor summaries and triggering immediate E2E-encrypted push delivery (#39).
+
+### Fixed
+- Resolve user home and config directories via `home_dir()` / `config_dir()` (falling back to `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH` and `LOCALAPPDATA` on Windows) across `default_upload_dir()`, `sanitize_inherited_path`, `RootWatchers::new`, `SourceEnv::from_process_env()`, `run_git_credential`, `trust_host_key`, and `cawide_ssh_command()`, fixing `cawide serve` startup crashes on Windows when `HOME` is unset.
+- Avoid creating or probing literal `./~` paths in the working directory when `config_dir()` or `home_dir()` is unavailable in `run_git_credential` and `trust_host_key`.
+
 ## [0.16.1] - 2026-11-27
 
 ### Fixed

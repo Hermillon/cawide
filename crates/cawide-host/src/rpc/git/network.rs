@@ -48,14 +48,11 @@ fn git_net_cmd<S: AsRef<std::ffi::OsStr>>(
 }
 
 fn cawide_ssh_command() -> String {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("~"));
-    let config_dir = std::env::var("CAWIDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join(".config/cawide"));
-    let home_kh = home.join(".ssh/known_hosts");
-    let cawide_kh = config_dir.join("ssh/known_hosts");
+    let home = crate::net::ipc::home_dir().unwrap_or_else(|_| PathBuf::from("~"));
+    let config_dir =
+        crate::net::ipc::config_dir().unwrap_or_else(|_| home.join(".config").join("cawide"));
+    let home_kh = home.join(".ssh").join("known_hosts");
+    let cawide_kh = config_dir.join("ssh").join("known_hosts");
     format!(
         "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\"{}\" -o UserKnownHostsFile=\"{}\"",
         home_kh.display(),
@@ -560,4 +557,59 @@ async fn get_conflicted_paths(engine: &GitEngine, ctx: &super::GitRequestCtx) ->
         }
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cawide_ssh_command_uses_home_and_config_dir() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let cfg = tmp.path().join("cfg");
+        env.set("HOME", &home);
+        env.set("CAWIDE_CONFIG_DIR", &cfg);
+
+        let cmd = cawide_ssh_command();
+        let expected_home_kh = home.join(".ssh").join("known_hosts");
+        let expected_cfg_kh = cfg.join("ssh").join("known_hosts");
+        assert!(cmd.contains(&format!(
+            "UserKnownHostsFile=\"{}\"",
+            expected_home_kh.display()
+        )));
+        assert!(cmd.contains(&format!(
+            "UserKnownHostsFile=\"{}\"",
+            expected_cfg_kh.display()
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cawide_ssh_command_windows_falls_back_to_userprofile_and_localappdata() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let userprofile = tmp.path().join("user");
+        let local_app_data = tmp.path().join("localappdata");
+        env.remove("HOME");
+        env.remove("CAWIDE_CONFIG_DIR");
+        env.set("USERPROFILE", &userprofile);
+        env.set("LOCALAPPDATA", &local_app_data);
+
+        let cmd = cawide_ssh_command();
+        let expected_home_kh = userprofile.join(".ssh").join("known_hosts");
+        let expected_cfg_kh = local_app_data
+            .join("cawide")
+            .join("ssh")
+            .join("known_hosts");
+        assert!(cmd.contains(&format!(
+            "UserKnownHostsFile=\"{}\"",
+            expected_home_kh.display()
+        )));
+        assert!(cmd.contains(&format!(
+            "UserKnownHostsFile=\"{}\"",
+            expected_cfg_kh.display()
+        )));
+    }
 }

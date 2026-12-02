@@ -1009,17 +1009,71 @@ mod tests {
         assert!(!filtered.contains(&public_v6)); // truncated by capacity 4
     }
 
+    #[test]
+    fn test_home_dir_uses_non_empty_home() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        env.remove("USERPROFILE");
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        env.set("HOME", tmp.path());
+        assert_eq!(home_dir().expect("home_dir"), tmp.path());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_home_dir_rejects_unset_or_empty_home() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        env.remove("HOME");
+        assert!(home_dir().is_err());
+        env.set("HOME", "");
+        assert!(home_dir().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_home_dir_windows_falls_back_to_userprofile_and_homedrive() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        env.remove("HOME");
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        env.set("USERPROFILE", r"C:\Users\Alice");
+        assert_eq!(
+            home_dir().expect("userprofile fallback"),
+            PathBuf::from(r"C:\Users\Alice")
+        );
+
+        env.set("HOME", "");
+        assert_eq!(
+            home_dir().expect("empty HOME falls back to USERPROFILE"),
+            PathBuf::from(r"C:\Users\Alice")
+        );
+
+        env.remove("USERPROFILE");
+        env.set("HOMEDRIVE", "D:");
+        assert!(home_dir().is_err());
+
+        env.set("HOMEPATH", r"\Users\Bob");
+        assert_eq!(
+            home_dir().expect("HOMEDRIVE+HOMEPATH fallback"),
+            PathBuf::from(r"D:\Users\Bob")
+        );
+
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        assert!(home_dir().is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn test_windows_default_config_dir_uses_localappdata() {
-        let prev = std::env::var_os("LOCALAPPDATA");
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\Test\AppData\Local");
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        env.remove("HOME");
+        env.set("USERPROFILE", tmp.path());
+        env.set("LOCALAPPDATA", r"C:\Users\Test\AppData\Local");
         let dir = default_config_dir().expect("default_config_dir");
         assert!(dir.ends_with("cawide"));
         assert!(dir.starts_with(r"C:\Users\Test\AppData\Local"));
-        match prev {
-            Some(v) => std::env::set_var("LOCALAPPDATA", v),
-            None => std::env::remove_var("LOCALAPPDATA"),
-        }
     }
 }

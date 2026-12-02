@@ -4,18 +4,17 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub fn run_git_credential(action: &str, config_dir: Option<PathBuf>) {
-    let cfg = config_dir.unwrap_or_else(|| {
-        std::env::var_os("CAWIDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("~"));
-                home.join(".config/cawide")
-            })
-    });
+fn resolve_config_dir(config_dir: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    match config_dir {
+        Some(dir) => Ok(dir),
+        None => crate::net::ipc::config_dir(),
+    }
+}
 
+pub fn run_git_credential(action: &str, config_dir: Option<PathBuf>) {
+    let Ok(cfg) = resolve_config_dir(config_dir) else {
+        std::process::exit(0);
+    };
     match action {
         "get" => handle_get(&cfg),
         "store" | "erase" => {
@@ -230,4 +229,57 @@ fn refresh_gitlab_token_sync(
 
         Ok((access_tok, new_ref, expires_in))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_config_dir_prefers_explicit_then_env_then_home() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let explicit = tmp.path().join("explicit");
+        assert_eq!(
+            resolve_config_dir(Some(explicit.clone())).expect("explicit"),
+            explicit
+        );
+
+        let env_cfg = tmp.path().join("env-cfg");
+        env.set("CAWIDE_CONFIG_DIR", &env_cfg);
+        assert_eq!(resolve_config_dir(None).expect("env"), env_cfg);
+
+        env.remove("CAWIDE_CONFIG_DIR");
+        env.remove("LOCALAPPDATA");
+        let home = tmp.path().join("home");
+        env.set("HOME", &home);
+        assert_eq!(
+            resolve_config_dir(None).expect("home"),
+            home.join(".config").join("cawide")
+        );
+
+        env.remove("HOME");
+        env.remove("USERPROFILE");
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        assert!(resolve_config_dir(None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_config_dir_windows_uses_localappdata_when_home_unset() {
+        let mut env = crate::test_env::EnvGuard::lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        env.remove("CAWIDE_CONFIG_DIR");
+        env.remove("HOME");
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        env.set("USERPROFILE", tmp.path());
+        let local_app_data = tmp.path().join("AppData").join("Local");
+        env.set("LOCALAPPDATA", &local_app_data);
+        assert_eq!(
+            resolve_config_dir(None).expect("localappdata"),
+            local_app_data.join("cawide")
+        );
+    }
 }

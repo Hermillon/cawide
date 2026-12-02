@@ -24,7 +24,7 @@ pub enum NetError {
     Timeout(&'static str),
     #[error("Invalid workspace directory {0}: {1}")]
     Workdir(String, std::io::Error),
-    #[error("Cannot determine upload directory: HOME is not set")]
+    #[error("Cannot determine upload directory: home directory is unavailable")]
     UploadDirUnavailable,
     #[error("Workspace watcher error: {0}")]
     Watcher(String),
