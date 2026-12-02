@@ -819,15 +819,11 @@ mod tests {
 
     #[test]
     fn test_observer_paths_from_env_uses_overrides_when_non_empty() {
-        let prev_home = std::env::var_os("HOME");
-        let prev_codex = std::env::var_os("CODEX_HOME");
-        let prev_state = std::env::var_os("XDG_STATE_HOME");
-        let prev_data = std::env::var_os("XDG_DATA_HOME");
-
-        std::env::set_var("HOME", "/tmp/h");
-        std::env::set_var("CODEX_HOME", "");
-        std::env::set_var("XDG_STATE_HOME", "/tmp/st");
-        std::env::set_var("XDG_DATA_HOME", "");
+        let mut env = crate::test_env::EnvGuard::lock();
+        env.set("HOME", "/tmp/h");
+        env.set("CODEX_HOME", "");
+        env.set("XDG_STATE_HOME", "/tmp/st");
+        env.set("XDG_DATA_HOME", "");
 
         let p = ObserverPaths::from_env().unwrap();
         assert_eq!(p.codex_home, PathBuf::from("/tmp/h/.codex"));
@@ -836,14 +832,5 @@ mod tests {
             p.opencode_data,
             PathBuf::from("/tmp/h/.local/share/opencode")
         );
-
-        let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
-            Some(x) => std::env::set_var(k, x),
-            None => std::env::remove_var(k),
-        };
-        restore("HOME", prev_home);
-        restore("CODEX_HOME", prev_codex);
-        restore("XDG_STATE_HOME", prev_state);
-        restore("XDG_DATA_HOME", prev_data);
     }
 }
