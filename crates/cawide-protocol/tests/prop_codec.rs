@@ -231,6 +231,20 @@ fn arb_rpc_request() -> impl Strategy<Value = RpcRequest> {
                 nonce,
             },
         ),
+        (
+            any::<String>(),
+            any::<u64>(),
+            any::<String>(),
+            any::<String>()
+        )
+            .prop_map(
+                |(session_id, prompt_id, prompt, note)| RpcRequest::AgentAnnotate {
+                    session_id,
+                    prompt_id,
+                    prompt,
+                    note,
+                },
+            ),
     ]
 }
 
@@ -573,6 +587,7 @@ fn arb_rpc_response() -> impl Strategy<Value = RpcResponse> {
         any::<Result<(), String>>().prop_map(RpcResponse::SetPushChannelV2),
         any::<Result<(), String>>().prop_map(RpcResponse::AgentRespond),
         any::<Result<Vec<u8>, String>>().prop_map(RpcResponse::AccountAdopt),
+        any::<Result<(), String>>().prop_map(RpcResponse::AgentAnnotate),
     ]
 }
 

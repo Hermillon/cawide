@@ -1097,7 +1097,7 @@ async fn dispatch_rpc(
     broadcaster: &HostEventBroadcaster,
     forge: &crate::forge::ForgeService,
     git_host_env: &crate::rpc::git::env::GitHostEnv,
-    push: &crate::push::PushService,
+    push: &Arc<crate::push::PushService>,
     account: &Arc<crate::cloud::trust_sync::AccountClaimer>,
     auth_store: &AuthorizedKeysStore,
     state: &ConnState,
@@ -1273,15 +1273,28 @@ async fn dispatch_rpc(
             prompt_id,
             prompt,
             choice,
-        } => RpcResponse::AgentRespond(
-            crate::agent::respond::respond_to_session(
+        } => {
+            let res = crate::agent::respond::respond_to_session(
                 registry,
                 &session_id,
                 prompt_id,
                 &prompt,
                 choice,
             )
-            .await,
+            .await;
+            if res.is_ok() {
+                push.cancel_pending_approval(&session_id, prompt_id, &prompt);
+            }
+            RpcResponse::AgentRespond(res)
+        }
+        RpcRequest::AgentAnnotate {
+            session_id,
+            prompt_id,
+            prompt,
+            note,
+        } => RpcResponse::AgentAnnotate(
+            push.annotate_pending_approval(&session_id, prompt_id, &prompt, note)
+                .await,
         ),
     }
 }

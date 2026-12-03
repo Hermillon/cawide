@@ -3,7 +3,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -297,13 +297,12 @@ pub async fn trust_host_key(
         format!("[{host}]:{port}")
     };
 
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("~"));
-    let home_kh = home.join(".ssh/known_hosts");
-    let cawide_kh = config_dir.join("ssh/known_hosts");
+    let home_kh = crate::net::ipc::home_dir()
+        .ok()
+        .map(|home| home.join(".ssh").join("known_hosts"));
+    let cawide_kh = config_dir.join("ssh").join("known_hosts");
 
-    for kh_file in [&home_kh, &cawide_kh] {
+    for kh_file in home_kh.iter().chain(std::iter::once(&cawide_kh)) {
         if kh_file.exists() {
             let mut check_cmd = Command::new("ssh-keygen");
             check_cmd.args(["-F", &host_arg, "-f", kh_file.to_str().unwrap()]);

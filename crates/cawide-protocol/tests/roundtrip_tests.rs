@@ -248,6 +248,12 @@ fn test_rpc_requests_and_responses_roundtrip() {
             epoch: 0,
             nonce: [0xaa; 32],
         },
+        RpcRequest::AgentAnnotate {
+            session_id: "sess-1".to_string(),
+            prompt_id: 42,
+            prompt: "Allow bash?".to_string(),
+            note: "Risk: high".to_string(),
+        },
     ];
 
     for req in requests {
@@ -436,8 +442,9 @@ fn test_rpc_requests_and_responses_roundtrip() {
         RpcResponse::AgentRespond(Err("prompt no longer open".into())),
         RpcResponse::AccountAdopt(Ok(vec![4, 5, 6])),
         RpcResponse::AccountAdopt(Err("not unmanaged".into())),
+        RpcResponse::AgentAnnotate(Ok(())),
+        RpcResponse::AgentAnnotate(Err("no pending alert for prompt".into())),
     ];
-
     for resp in responses {
         let bytes = postcard::to_allocvec(&resp).expect("serialization failed");
         let decoded: RpcResponse = postcard::from_bytes(&bytes).expect("deserialization failed");
@@ -1077,8 +1084,16 @@ fn rpc_variant_indices_are_append_only() {
                 nonce: [0u8; 32],
             },
         ),
+        (
+            20,
+            RpcRequest::AgentAnnotate {
+                session_id: "s".into(),
+                prompt_id: 1,
+                prompt: "p".into(),
+                note: "n".into(),
+            },
+        ),
     ];
-
     for (expected_idx, req) in requests {
         let bytes = postcard::to_allocvec(&req).expect("serialize RpcRequest");
         assert_eq!(
@@ -1140,8 +1155,8 @@ fn rpc_variant_indices_are_append_only() {
         (17, RpcResponse::SetPushChannelV2(Ok(()))),
         (18, RpcResponse::AgentRespond(Ok(()))),
         (19, RpcResponse::AccountAdopt(Ok(vec![]))),
+        (20, RpcResponse::AgentAnnotate(Ok(()))),
     ];
-
     for (expected_idx, resp) in responses {
         let bytes = postcard::to_allocvec(&resp).expect("serialize RpcResponse");
         assert_eq!(

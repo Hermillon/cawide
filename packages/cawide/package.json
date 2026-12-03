@@ -1,7 +1,7 @@
 {
   "name": "cawide",
-  "version": "0.16.1",
-  "description": "Run your terminal and AI coding agents on your computer, drive them from your iPhone.",
+  "version": "0.16.2",
+  "description": "Cawide is a native iPhone app and CLI that runs AI coding agents like Claude Code and Codex on your computer and lets you control them from your phone, with a real terminal, Git review, files, and localhost preview.",
   "homepage": "https://cawide.dev",
   "license": "Apache-2.0",
   "author": "Đỗ Đăng Long",
@@ -46,10 +46,10 @@
     "arm64"
   ],
   "optionalDependencies": {
-    "cawide-darwin-arm64": "0.16.1",
-    "cawide-darwin-x64": "0.16.1",
-    "cawide-linux-x64": "0.16.1",
-    "cawide-linux-arm64": "0.16.1",
-    "cawide-win32-x64": "0.16.1"
+    "cawide-darwin-arm64": "0.16.2",
+    "cawide-darwin-x64": "0.16.2",
+    "cawide-linux-x64": "0.16.2",
+    "cawide-linux-arm64": "0.16.2",
+    "cawide-win32-x64": "0.16.2"
   }
 }

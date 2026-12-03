@@ -731,6 +731,41 @@ impl SessionRegistry {
             claude_pending,
         })
     }
+    pub fn is_prompt_open(&self, session_id: &str, attention_id: u64, prompt: &str) -> bool {
+        let snap = match self.respond_snapshot(session_id) {
+            Some(s) => s,
+            None => return false,
+        };
+        let Some(state) = snap.agent_state else {
+            return false;
+        };
+        if matches!(state.status, AgentStatus::Thinking { .. }) {
+            return false;
+        }
+        match &state.status {
+            AgentStatus::WaitingForInput {
+                prompt: wire_prompt,
+                ..
+            } => {
+                if let Some(head) = snap.head_attention {
+                    if attention_id != 0 {
+                        head.id == attention_id
+                    } else if !prompt.is_empty() {
+                        head.prompt == prompt
+                    } else {
+                        false
+                    }
+                } else if attention_id != 0 {
+                    false
+                } else if !prompt.is_empty() {
+                    wire_prompt == prompt
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
 
     pub fn register_agent_stream(
         &self,
